@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0 (2026-12-15)
+
+- New `send` command: direct message, channel message or thread reply. Preview by default, sends with `--yes`. **The tool is no longer strictly read-only.**
+- Requests longer than 512 bytes now go through the bridge.
+- `search`, `thread` and `history` return `user_id`, and `search` returns `channel_id`.
+
 ## 1.0.0 (2026-11-20)
 
 First public version.

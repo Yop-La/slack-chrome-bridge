@@ -3,6 +3,9 @@
 
 const ID = /^[A-Z0-9]{8,14}$/;
 const TS = /^\d{10}\.\d{6}$/;
+const CONVERSATION = /^[CDG][A-Z0-9]{7,13}$/;
+const USER = /^[UW][A-Z0-9]{7,13}$/;
+export const MAX_TEXT = 4000;
 const FILE_ID = /^F[A-Z0-9]{8,14}$/;
 
 const int = (v, lo, hi) => v === undefined || (Number.isInteger(v) && v >= lo && v <= hi);
@@ -28,6 +31,12 @@ export function validate(op, p) {
       return ID.test(p.user ?? '');
     case 'file':
       return FILE_ID.test(p.file ?? '');
+    case 'send':
+      // Exactly one destination: a conversation (optionally a thread in it) or a person.
+      return typeof p.text === 'string' && p.text.trim().length > 0 && p.text.length <= MAX_TEXT
+        && (p.user === undefined
+          ? CONVERSATION.test(p.channel ?? '') && (p.ts === undefined || TS.test(p.ts))
+          : p.channel === undefined && p.ts === undefined && USER.test(p.user));
     default:
       return false;
   }

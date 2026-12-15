@@ -73,6 +73,80 @@ export async function callSlack(method, params, workspace) {
   return data;
 }
 
+// Sends one message as the signed-in user. The only write in this extension.
+//
+// A failed request may still have reached Slack, so chat.postMessage is attempted ONCE, never
+// retried on another host. A harmless read first finds the host that answers from this tab.
+export async function sendSlack(p, workspace) {
+  if (location.origin !== 'https://app.slack.com') {
+    return { ok: false, error: 'tab_not_on_slack' };
+  }
+  let team;
+  try {
+    team = JSON.parse(localStorage.getItem('localConfig_v2') || '{}')?.teams?.[workspace];
+  } catch {
+    return { ok: false, error: 'slack_config_unreadable' };
+  }
+  const token = team?.token;
+  if (typeof token !== 'string' || !token.startsWith('xoxc-')) {
+    return { ok: false, error: 'session_not_found', hint: 'Sign in to Slack Web again in this Chrome profile.' };
+  }
+  const base = typeof team.url === 'string' && /^https:\/\/[a-z0-9-]+(\.enterprise)?\.slack\.com\/$/.test(team.url)
+    ? team.url
+    : 'https://app.slack.com/';
+  const post = async (host, method, params) => {
+    const body = new FormData();
+    body.append('token', token);
+    for (const [key, value] of Object.entries(params)) body.append(key, String(value));
+    const response = await fetch(`${host}api/${method}`, { method: 'POST', body, credentials: 'include' });
+    if (response.status === 429) {
+      return { ok: false, error: 'rate_limited', retry_after: Number(response.headers.get('Retry-After')) || 30 };
+    }
+    return response.json();
+  };
+
+  let host;
+  let check;
+  for (const candidate of new Set([base, 'https://app.slack.com/'])) {
+    try {
+      check = p.user
+        ? await post(candidate, 'users.info', { user: p.user })
+        : await post(candidate, 'conversations.info', { channel: p.channel });
+      host = candidate;
+      break;
+    } catch {
+      // try the next host: nothing has been sent yet
+    }
+  }
+  if (!host) return { ok: false, error: 'network', hint: 'Nothing was sent.' };
+  if (check?.ok !== true) return { ok: false, error: check?.error || 'destination_not_found', hint: 'Nothing was sent.' };
+
+  let channel = p.channel;
+  if (p.user) {
+    let opened;
+    try {
+      opened = await post(host, 'conversations.open', { users: p.user });
+    } catch {
+      return { ok: false, error: 'network', hint: 'Nothing was sent.' };
+    }
+    channel = opened?.channel?.id;
+    if (opened?.ok !== true || !channel) {
+      return { ok: false, error: opened?.error || 'cannot_open_dm', hint: 'Nothing was sent.' };
+    }
+  }
+
+  let sent;
+  try {
+    sent = await post(host, 'chat.postMessage', p.ts
+      ? { channel, text: p.text, thread_ts: p.ts }
+      : { channel, text: p.text });
+  } catch {
+    return { ok: false, error: 'send_uncertain', hint: 'The message may have been sent. Check in Slack before trying again.' };
+  }
+  if (sent?.ok !== true) return { ok: false, error: sent?.error || 'send_failed', retry_after: sent?.retry_after };
+  return { ok: true, channel: sent.channel, ts: sent.ts };
+}
+
 // Downloads a Slack file with the tab's session and returns it base64-encoded.
 // Only accepts Slack file URLs (the url_private returned by files.info).
 export async function downloadSlackFile(url, maxBytes) {

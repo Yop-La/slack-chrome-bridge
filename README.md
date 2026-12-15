@@ -1,8 +1,8 @@
 # Slack Chrome Bridge
 
-Read-only Slack access from the command line, using the Slack Web session you already have open in Chrome.
+Read Slack and send messages from the command line, using the Slack Web session you already have open in Chrome.
 
-Search messages, read threads and channel history, and download shared files, as JSON. No Slack app, no bot, no token to copy or refresh.
+Search messages, read threads and channel history, download shared files, and send messages as yourself, with a preview first. Output is JSON. No Slack app, no bot, no token to copy or refresh.
 
 ```console
 $ slack-chrome-bridge search 'deploy in:#ops after:2026-11-01' --count 5
@@ -68,7 +68,7 @@ sequenceDiagram
 
     CLI->>Bridge: request (private named pipe)
     Bridge->>Ext: Native Messaging
-    Ext->>Ext: check against read-only allow-list
+    Ext->>Ext: check against the allow-list
     Ext->>Tab: inject the API call
     Tab->>Slack: fetch(api/…) with your session
     Slack-->>Tab: JSON
@@ -81,7 +81,7 @@ Your session token stays in the Slack tab (steps 4 to 7). The terminal, the brid
 
 1. The command writes a request (operation + parameters) to a named pipe in a directory only your account can access.
 2. The bridge, started by Chrome through [Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging), forwards it to the extension. Only this extension is allowed to start the bridge.
-3. The extension checks the request against a fixed list of read-only operations, then injects a small function into your Slack Web tab.
+3. The extension checks the request against a fixed list of operations, then injects a small function into your Slack Web tab.
 4. That function reads the session Slack Web keeps in the page and calls the Slack Web API, like Slack Web does. Chrome adds the session cookie.
 5. The answer travels back the same way. Fields that could contain a token are removed before it leaves the tab.
 
@@ -96,11 +96,12 @@ More details in [docs/architecture.md](docs/architecture.md).
 | `link` | Read the thread behind any Slack permalink | `conversations.replies` |
 | `history` | Read a channel over a time range | `conversations.history` |
 | `file` | Download a shared file, and extract its text for PDFs and text files | `files.info` + file download |
+| `send` | Send a message as you: direct message, channel or thread reply. Preview only, unless `--yes` | `conversations.open`, `chat.postMessage` |
 | `doctor` | Check every link of the chain and say what to fix | |
 
 User IDs in authors and mentions are replaced with names. Names are cached locally.
 
-**Read-only by design.** The extension and the injected code each refuse any method outside the list above. Nothing can post, react, edit or delete.
+**One write, and only one.** Since 1.1.0, `send` can post a message as you. The other commands only read, and the extension refuses any operation outside the list above: nothing can react, edit or delete. If you want a strictly read-only tool, use version 1.0.0 (commit `394e08a`).
 
 ## Prerequisites
 
@@ -153,6 +154,21 @@ slack-chrome-bridge history C0123ABCD --oldest 1793491200 --latest 1794096000 --
 slack-chrome-bridge file F0123ABCDEF
 ```
 
+### Send a message
+
+```bash
+slack-chrome-bridge send --user U0123ABCD 'Hello'              # direct message
+slack-chrome-bridge send --channel C0123ABCD 'Hello'           # channel
+slack-chrome-bridge send --reply-to 'https://acme.slack.com/archives/C0123ABCD/p1795021500123456' 'Reply in the thread'
+```
+
+- **Without `--yes`, nothing is sent**: the command shows the destination and the text. Add `--yes` to send.
+- A send is never retried automatically. If the error says "may have been sent", check in Slack before trying again.
+- Mentions (`@channel`, `@someone`) are sent as plain text, so a message cannot notify a whole channel by mistake.
+- `search` returns the `user_id`, `channel_id` and `permalink` to use here.
+
+### Output
+
 - Output is JSON on stdout, errors on stderr with exit code 1.
 - `--raw` returns the full Slack API answer instead of the compact form.
 - Files are saved to `~/.cache/slack-chrome-bridge/files/` (or `--out DIR`), readable by your account only. For PDFs and text files, a `.txt` with the extracted text is saved next to them.
@@ -164,11 +180,16 @@ The [`skills/`](skills) folder contains two ready-made [Claude Code skills](http
 - `slack-search`: turns a question into Slack searches and returns a table of messages with links.
 - `slack-thread`: reads a thread from a link, follows attachments, and summarizes decisions and open points.
 
-Copy them into `~/.claude/skills/` and allow the command in your Claude Code settings:
+Copy them into `~/.claude/skills/` and allow the **read** commands in your Claude Code settings:
 
 ```json
-{ "permissions": { "allow": ["Bash(slack-chrome-bridge:*)"] } }
+{ "permissions": { "allow": [
+  "Bash(slack-chrome-bridge search:*)", "Bash(slack-chrome-bridge thread:*)", "Bash(slack-chrome-bridge link:*)",
+  "Bash(slack-chrome-bridge history:*)", "Bash(slack-chrome-bridge file:*)"
+] } }
 ```
+
+Do not allow `slack-chrome-bridge:*`: it would let the agent run `send --yes` without asking you.
 
 Other agents can call the command directly: it is a plain CLI with JSON output.
 
@@ -176,8 +197,8 @@ Other agents can call the command directly: it is a plain CLI with JSON output.
 
 Read [SECURITY.md](SECURITY.md) before installing. In short:
 
-- **The extension acts with your Slack session.** It can read what you can read. Only load code you have reviewed, and do not install extensions you do not trust next to it.
-- **It cannot write.** Every request is checked twice (in the extension and in the tab) against a list of read-only methods.
+- **The extension acts with your Slack session.** It can read what you can read, and send messages as you. Only load code you have reviewed, and do not install extensions you do not trust next to it.
+- **It can send messages, nothing else.** Reads are checked twice (in the extension and in the tab) against a list of read-only methods. `send` is a separate function, and the command line only uses it with `--yes`.
 - **The token stays in the tab.** It is never sent to the bridge, the terminal or the disk.
 - **No network port is opened.** The bridge uses Chrome Native Messaging and named pipes private to your account.
 - **This uses Slack Web's internal API**, not the public OAuth flow. It is not endorsed by Slack, may break when Slack changes its web client, and may not be allowed by your workspace policy. You are responsible for checking that.

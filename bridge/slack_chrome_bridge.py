@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only Slack access from the command line, through the Slack Web session open in Chrome.
+"""Slack reading and sending from the command line, through the Slack Web session open in Chrome.
 
 The command talks to a Chrome extension through a local bridge (Chrome Native Messaging and
 named pipes private to your macOS account). The extension runs each request inside your Slack
@@ -28,7 +28,7 @@ import time
 import uuid
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 HOST_NAME = "io.github.slack_chrome_bridge"
 RUNTIME_DIR = Path(f"/tmp/slack-chrome-bridge-{os.getuid()}")
@@ -39,6 +39,8 @@ FRAME_SIZE = struct.Struct("=I")
 MAX_FRAME_BYTES = 48 * 1024 * 1024  # a base64-encoded file can be several MB
 BROWSER_TIMEOUT = 75
 CLIENT_TIMEOUT = 90
+MAX_REQUEST_BYTES = 32 * 1024
+MAX_TEXT = 4000
 
 MENTION = re.compile(r"<@([UW][A-Z0-9]{6,})(?:\|[^>]*)?>")
 TEXT_TYPES = {"text", "csv", "markdown", "json", "python", "sql", "yaml", "javascript", "shell"}
@@ -96,18 +98,36 @@ def open_fifo(path, mode):
     return fd
 
 
+def exact_reader(stream, deadline):
+    """read(size) on a non-blocking pipe: waits for all the bytes, until the deadline."""
+    def read(size):
+        data = bytearray()
+        while len(data) < size:
+            ready, _, _ = select.select([stream], [], [], max(0, deadline - time.monotonic()))
+            if not ready:
+                raise TimeoutError
+            chunk = stream.read(size - len(data))
+            if chunk:
+                data.extend(chunk)
+        return data
+    return read
+
+
+def write_all(stream, data, deadline):
+    pending = memoryview(data)
+    while pending:
+        _, writable, _ = select.select([], [stream], [], max(0, deadline - time.monotonic()))
+        if not writable:
+            raise TimeoutError
+        written = stream.write(pending)
+        if written:
+            pending = pending[written:]
+
+
 def reply(path, result):
     try:
         with os.fdopen(open_fifo(path, os.O_WRONLY), "wb", buffering=0) as output:
-            pending = memoryview(frame(result))
-            deadline = time.monotonic() + 30
-            while pending:
-                _, writable, _ = select.select([], [output], [], max(0, deadline - time.monotonic()))
-                if not writable:
-                    return
-                written = output.write(pending)
-                if written:
-                    pending = pending[written:]
+            write_all(output, frame(result), time.monotonic() + 30)
     except (OSError, ValueError):
         pass  # the command may have been interrupted while waiting
 
@@ -127,8 +147,10 @@ def serve_chrome(browser_input, browser_output):
                         # Chrome only speaks in answer to a request: anything else means it closed.
                         return
                     try:
-                        request = read_message(requests.read)
+                        request = read_message(exact_reader(requests, time.monotonic() + 5))
                     except (OSError, EOFError, ValueError, struct.error):
+                        while requests.read(65536):  # incomplete request: drop what is left of it
+                            pass
                         continue
                     request_id = request.pop("id", "")
                     if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
@@ -160,26 +182,15 @@ def call(op, params):
     try:
         with os.fdopen(open_fifo(response_path, os.O_RDWR), "rb", buffering=0) as response:
             request = frame({"id": request_id, "op": op, "params": params})
-            with os.fdopen(open_fifo(path, os.O_WRONLY), "wb", buffering=0) as requests:
-                if len(request) > os.fpathconf(requests.fileno(), "PC_PIPE_BUF"):
-                    raise BridgeError("Request too long for the local bridge. Shorten it.")
-                if requests.write(request) != len(request):
-                    raise BridgeError("The local bridge is busy. Try again in a few seconds.")
+            if len(request) > MAX_REQUEST_BYTES:
+                raise BridgeError("Request too long for the local bridge. Shorten it.")
+            # Above PIPE_BUF (512 bytes on macOS) a write can be split: one command writes at a time.
+            with (RUNTIME_DIR / "client.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with os.fdopen(open_fifo(path, os.O_WRONLY), "wb", buffering=0) as requests:
+                    write_all(requests, request, time.monotonic() + 10)
 
-            deadline = time.monotonic() + CLIENT_TIMEOUT
-
-            def read_exact(size):
-                data = bytearray()
-                while len(data) < size:
-                    ready, _, _ = select.select([response], [], [], max(0, deadline - time.monotonic()))
-                    if not ready:
-                        raise TimeoutError
-                    chunk = response.read(size - len(data))
-                    if chunk:
-                        data.extend(chunk)
-                return data
-
-            return read_message(read_exact)
+            return read_message(exact_reader(response, time.monotonic() + CLIENT_TIMEOUT))
     except OSError as error:
         if error.errno not in {errno.ENOENT, errno.ENXIO}:
             raise
@@ -227,7 +238,7 @@ def install_host(extension_id, browser="chrome"):
     executable = shlex.join([sys.executable, str(Path(__file__).resolve()), "_native"])
     manifest = {
         "name": HOST_NAME,
-        "description": "Slack Chrome Bridge (read-only local bridge)",
+        "description": "Slack Chrome Bridge (local bridge)",
         "path": str(launcher),
         "type": "stdio",
         "allowed_origins": [f"chrome-extension://{extension_id}/"],
@@ -316,6 +327,10 @@ def _message(m, channel=None):
     }
     if channel:
         out["channel"] = channel
+    if re.fullmatch(r"[UW][A-Z0-9]{6,}", str(m.get("user") or "")):
+        out["user_id"] = m["user"]
+    if isinstance(m.get("channel"), dict) and m["channel"].get("id"):
+        out["channel_id"] = m["channel"]["id"]
     for key in ("permalink", "thread_ts", "reply_count"):
         if m.get(key):
             out[key] = m[key]
@@ -389,6 +404,68 @@ def resolve_names(result, lookup=None):
         if m.get("text"):
             m["text"] = MENTION.sub(lambda g: "@" + cache.get(g.group(1), g.group(1)), m["text"])
     return result
+
+
+# ---------------------------------------------------------------------------
+# Sending
+# ---------------------------------------------------------------------------
+
+def escape_text(text):
+    """Plain text for Slack: no hidden mention (<!channel>, <@U...>) can slip in."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _user_name(uid):
+    data = call("user", {"user": uid})
+    if data.get("ok") is not True:
+        raise BridgeError(_error_text(data))
+    user = data.get("user") or {}
+    return (user.get("profile") or {}).get("real_name") or user.get("real_name") or user.get("name") or uid
+
+
+def describe_destination(params):
+    if "user" in params:
+        return f"DM: {_user_name(params['user'])}"
+    data = call("channel", {"channel": params["channel"]})
+    if data.get("ok") is not True:
+        raise BridgeError(_error_text(data))
+    channel = data.get("channel") or {}
+    if channel.get("is_im"):
+        label = f"DM: {_user_name(channel['user'])}"
+    else:
+        label = f"#{channel.get('name') or params['channel']}"
+        if channel.get("is_mpim"):
+            label = f"group DM: {channel.get('name')}"
+    return label + (" (reply in thread)" if "ts" in params else "")
+
+
+def send_message(args):
+    """Preview by default. Sends only with --yes."""
+    text = args.text.strip()
+    if not text:
+        raise BridgeError("Empty message.")
+    escaped = escape_text(text)
+    if len(escaped) > MAX_TEXT:
+        raise BridgeError(f"Message too long ({MAX_TEXT} characters at most).")
+    if args.user:
+        params = {"user": args.user}
+    elif args.reply_to:
+        channel, ts = parse_permalink(args.reply_to)
+        params = {"channel": channel, "ts": ts}
+    else:
+        params = {"channel": args.channel}
+    destination = describe_destination(params)
+    if not args.yes:
+        return {"sent": False, "preview": True, "to": destination, "text": text, "next": "Add --yes to send."}
+    try:
+        result = call("send", {**params, "text": escaped})
+    except (EOFError, TimeoutError) as error:
+        raise BridgeError("No answer: the message may have been sent. Check in Slack before trying again.") from error
+    if result.get("ok") is not True:
+        if result.get("error") == "chrome_timeout":
+            raise BridgeError("No answer: the message may have been sent. Check in Slack before trying again.")
+        raise BridgeError(_error_text(result))
+    return {"sent": True, "to": destination, "channel_id": result.get("channel"), "ts": result.get("ts"), "text": text}
 
 
 # ---------------------------------------------------------------------------
@@ -487,6 +564,14 @@ def build_parser():
     link.add_argument("url")
     link.add_argument("--raw", action="store_true")
 
+    send = commands.add_parser("send", help="Send a message as you (preview only, unless --yes)")
+    target = send.add_mutually_exclusive_group(required=True)
+    target.add_argument("--user", help="Person (U... ID): direct message")
+    target.add_argument("--channel", help="Conversation ID (C..., G... or D...): new message")
+    target.add_argument("--reply-to", metavar="PERMALINK", help="Link of a message: reply in its thread")
+    send.add_argument("text")
+    send.add_argument("--yes", action="store_true", help="Really send. Without it, only shows the preview")
+
     file_cmd = commands.add_parser("file", help="Download a Slack file (F... ID or /files/... link)")
     file_cmd.add_argument("file")
     file_cmd.add_argument("--out", help=f"Destination folder (default: {FILES_DIR})")
@@ -505,6 +590,8 @@ def run(args):
         return doctor(args.browser)
     if args.command == "file":
         return download_file(args.file, args.out)
+    if args.command == "send":
+        return send_message(args)
     if args.command == "search":
         op, params = "search", {"query": args.query.strip(), "count": args.count, "page": args.page,
                                 "sort": args.sort, "sort_dir": "desc"}

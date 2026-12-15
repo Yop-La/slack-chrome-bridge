@@ -18,13 +18,16 @@
 4. It runs `callSlack(method, params, workspace)` in that tab with `chrome.scripting.executeScript({world: 'MAIN'})`.
 5. `callSlack` reads `localStorage.localConfig_v2.teams[<workspace>].token`, posts a form to `https://<workspace host>/api/<method>` (falling back to `https://app.slack.com/api/<method>`), and returns the JSON answer without any `token` field.
 6. For `file`, the worker then runs `downloadSlackFile(url_private_download)` in the tab and returns the content base64-encoded (30 MB max).
-7. The answer goes back to the bridge on stdin, then to the reply pipe, then to the command, which resolves user names and prints JSON.
+7. For `send`, the worker runs `sendSlack` instead: it checks the destination with a read, opens the direct message if needed, then calls `chat.postMessage` once, without retry.
+8. The answer goes back to the bridge on stdin, then to the reply pipe, then to the command, which resolves user names and prints JSON.
 
 ## Timeouts and limits
 
 | Limit | Value |
 |---|---|
 | Search query length | 500 characters |
+| Message length (`send`) | 4000 characters |
+| Request size | 32 KB |
 | Results per search page | 100 |
 | Replies per thread call | 1000 (the CLI asks for 200) |
 | File size | 30 MB |
