@@ -7,6 +7,8 @@ import os
 import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -99,6 +101,92 @@ class ResolveNamesTest(unittest.TestCase):
         result = {"messages": [{"user": "U09ZZZZZZ", "text": "x"}]}
         out = bridge.resolve_names(result, lambda uid: {"ok": False, "error": "user_not_found"})
         self.assertEqual(out["messages"][0]["user"], "U09ZZZZZZ")
+
+
+class SendTest(unittest.TestCase):
+    LINK = "https://acme.slack.com/archives/D0123ABCD/p1731000000123456"
+
+    def setUp(self):
+        self.calls = []
+        self.original = bridge.call
+        bridge.call = self.fake_call
+
+    def tearDown(self):
+        bridge.call = self.original
+
+    def fake_call(self, op, params):
+        self.calls.append((op, params))
+        return {
+            "user": {"ok": True, "user": {"profile": {"real_name": "Ada Lovelace"}}},
+            "channel": {"ok": True, "channel": {"is_im": True, "user": "U01ABCDEF"}},
+            "send": {"ok": True, "channel": "D0123ABCD", "ts": "1731000001.000001"},
+        }[op]
+
+    def send(self, *argv):
+        return bridge.run(bridge.build_parser().parse_args(["send", *argv]))
+
+    def sent(self):
+        return [params for op, params in self.calls if op == "send"]
+
+    def test_preview_sends_nothing(self):
+        out = self.send("--reply-to", self.LINK, "hello")
+        self.assertEqual((out["sent"], out["to"]), (False, "DM: Ada Lovelace (reply in thread)"))
+        self.assertEqual(self.sent(), [])
+
+    def test_yes_sends_once(self):
+        self.assertTrue(self.send("--reply-to", self.LINK, "hello", "--yes")["sent"])
+        self.assertEqual(self.sent(), [{"channel": "D0123ABCD", "ts": "1731000000.123456", "text": "hello"}])
+
+    def test_mentions_are_neutralised(self):
+        self.send("--user", "U01ABCDEF", "<!channel> A & B", "--yes")
+        self.assertEqual(self.sent()[0]["text"], "&lt;!channel&gt; A &amp; B")
+
+    def test_one_destination_only(self):
+        with self.assertRaises(SystemExit), open(os.devnull, "w") as null:
+            sys.stderr, old = null, sys.stderr
+            try:
+                self.send("--user", "U01ABCDEF", "--channel", "C0123ABCD", "x")
+            finally:
+                sys.stderr = old
+
+
+class PipeTest(unittest.TestCase):
+    """Real pipes, with a fake browser that echoes each request."""
+
+    def test_long_and_concurrent_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir, bridge.RUNTIME_DIR = bridge.RUNTIME_DIR, Path(tmp) / "run"
+            to_browser_r, to_browser_w = os.pipe()
+            from_browser_r, from_browser_w = os.pipe()
+
+            def browser():
+                with os.fdopen(to_browser_r, "rb") as inp, os.fdopen(from_browser_w, "wb") as out:
+                    for _ in range(4):
+                        out.write(bridge.frame({"ok": True, "echo": bridge.read_message(inp.read)}))
+                        out.flush()
+
+            def host():
+                with os.fdopen(from_browser_r, "rb", buffering=0) as inp, os.fdopen(to_browser_w, "wb") as out:
+                    bridge.serve_chrome(inp, out)
+
+            threads = [threading.Thread(target=t, daemon=True) for t in (browser, host)]
+            try:
+                for t in threads:
+                    t.start()
+                while not (bridge.RUNTIME_DIR / "requests").exists():
+                    time.sleep(0.01)
+                texts = [letter * 3000 for letter in "abcd"]
+                answers = []
+                clients = [threading.Thread(target=lambda x=x: answers.append(bridge.call("send", {"text": x}))) for x in texts]
+                for c in clients:
+                    c.start()
+                for c in clients:
+                    c.join(20)
+                self.assertEqual(sorted(a["echo"]["params"]["text"] for a in answers), texts)
+                for t in threads:
+                    t.join(5)
+            finally:
+                bridge.RUNTIME_DIR = old_dir
 
 
 class FilesTest(unittest.TestCase):

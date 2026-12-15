@@ -30,6 +30,18 @@ test('file needs an F... ID', () => {
   assert.equal(validate('file', { file: 'C0123ABCDEF' }), false);
 });
 
+test('send needs a text and exactly one valid destination', () => {
+  assert.equal(validate('send', { channel: 'C0123ABCD', text: 'hi' }), true);
+  assert.equal(validate('send', { channel: 'D0123ABCD', ts: '1731000000.123456', text: 'hi' }), true);
+  assert.equal(validate('send', { user: 'U0123ABCD', text: 'hi' }), true);
+  assert.equal(validate('send', { text: 'hi' }), false);
+  assert.equal(validate('send', { channel: 'C0123ABCD', user: 'U0123ABCD', text: 'hi' }), false);
+  assert.equal(validate('send', { channel: 'U0123ABCD', text: 'hi' }), false);
+  assert.equal(validate('send', { channel: 'C0123ABCD', ts: 'x', text: 'hi' }), false);
+  assert.equal(validate('send', { channel: 'C0123ABCD', text: '  ' }), false);
+  assert.equal(validate('send', { channel: 'C0123ABCD', text: 'x'.repeat(4001) }), false);
+});
+
 test('unknown operations and bad shapes are refused', () => {
   assert.equal(validate('chat.postMessage', { channel: 'C0123ABCD' }), false);
   assert.equal(validate('search', null), false);

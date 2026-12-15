@@ -6,7 +6,7 @@ test-python:
 	python3 -m unittest discover -s tests -v
 
 test-js:
-	node --test tests/validate.test.mjs
+	node --test tests/validate.test.mjs tests/send.test.mjs
 
 lint:
 	python3 -m py_compile bridge/slack_chrome_bridge.py

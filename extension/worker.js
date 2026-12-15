@@ -1,7 +1,7 @@
 // Service worker: receives requests from the local bridge (Native Messaging), validates them
-// against a fixed list of read-only operations, and runs them inside the linked Slack tab.
+// against a fixed list of operations, and runs them inside the linked Slack tab.
 
-import { callSlack, downloadSlackFile } from './slack-api.js';
+import { callSlack, downloadSlackFile, sendSlack } from './slack-api.js';
 import { validate } from './validate.js';
 
 const APP_URL = 'https://app.slack.com/client/*';
@@ -9,7 +9,7 @@ const HOST_NAME = 'io.github.slack_chrome_bridge';
 const MAX_FILE_BYTES = 30 * 1024 * 1024;
 let bridge;
 
-// The only operations the command line can request. All of them only read.
+// The read operations the command line can request. The only write is 'send', handled apart.
 const OPERATIONS = {
   search: (p) => ['search.messages', {
     query: p.query, count: p.count, page: p.page, sort: p.sort, sort_dir: p.sort_dir, highlight: false,
@@ -32,7 +32,7 @@ function workspaceId(url) {
 async function handle(request) {
   const op = request?.op;
   const params = request?.params ?? {};
-  if (!Object.hasOwn(OPERATIONS, op) || !validate(op, params)) {
+  if ((op !== 'send' && !Object.hasOwn(OPERATIONS, op)) || !validate(op, params)) {
     return { ok: false, error: 'invalid_request' };
   }
 
@@ -50,6 +50,10 @@ async function handle(request) {
     const [execution] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', func, args });
     return execution?.result ?? { ok: false, error: 'no_response_from_tab' };
   };
+  if (op === 'send') {
+    const { channel, user, ts, text } = params;
+    return run(sendSlack, [{ channel, user, ts, text }, workspace]);
+  }
   const [method, apiParams] = OPERATIONS[op](params);
   const info = await run(callSlack, [method, apiParams, workspace]);
   if (op !== 'file' || info?.ok !== true) return info;
